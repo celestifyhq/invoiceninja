@@ -6696,6 +6696,9 @@ $lang = array(
     'weekly_save_failed' => 'Some changes could not be saved',
     'default_task_description' => 'Default Task Description',
     'default_task_description_help' => 'New tasks start with this description',
+    'revolut_pay' => 'Revolut Pay',
+    'payment_type_Revolut Pay' => 'Revolut Pay',
+    'revolut_pay_another_account' => 'Another Revolut Pay account',
 );
 
 return $lang;
