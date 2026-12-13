@@ -26,9 +26,13 @@ use App\PaymentDrivers\Revolut\CreditCard;
 use App\PaymentDrivers\Revolut\Hosted;
 use App\PaymentDrivers\Revolut\MerchantApi;
 use App\PaymentDrivers\Revolut\RevolutPay;
+use App\Services\Email\Email;
+use App\Services\Email\EmailObject;
 use App\Utils\Traits\MakesHash;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\RedirectResponse;
+use Illuminate\Mail\Mailables\Address;
+use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Cache;
 
 /**
@@ -650,6 +654,12 @@ class RevolutPaymentDriver extends BaseDriver
             return response()->json([], 200);
         }
 
+        $refunded_payment = $this->paymentWithRefund((string) $event['order_id']);
+
+        if ($refunded_payment) {
+            return $this->settleRefund($refunded_payment, (string) $event['order_id'], (string) $event['event']);
+        }
+
         $reference = $event['merchant_order_ext_ref'] ?? null;
 
         $payment_hash = $reference ? PaymentHash::query()->where('hash', $reference)->first() : null;
@@ -677,6 +687,140 @@ class RevolutPaymentDriver extends BaseDriver
         }
 
         return response()->json([], 200);
+    }
+
+    private function paymentWithRefund(string $refund_id): ?Payment
+    {
+        if (! preg_match('/^[A-Za-z0-9_-]+$/', $refund_id)) {
+            return null;
+        }
+
+        return Payment::withTrashed()
+            ->where('company_gateway_id', $this->company_gateway->id)
+            ->whereJsonContainsKey('meta->revolut_refunds->' . $refund_id)
+            ->first();
+    }
+
+    /**
+     * Records a refund kept on the payment once Revolut completed it, or notes
+     * that Revolut did not. The refund order is read back from the API.
+     */
+    private function settleRefund(Payment $payment, string $refund_id, string $event)
+    {
+        $this->setClient($payment->client);
+
+        try {
+            return Cache::lock('revolut_refund_' . $payment->id, 60)->block(5, function () use ($payment, $refund_id, $event) {
+                $payment = $payment->fresh();
+                $refund = $this->storedRefunds($payment)[$refund_id] ?? [];
+
+                if (! empty($refund['settled_at']) || in_array($refund['state'] ?? '', self::FAILED_REFUND_STATES)) {
+                    return response()->json([], 200);
+                }
+
+                $order = $this->api()->retrieveOrder($refund_id);
+
+                if (! $order) {
+                    return response()->json(['message' => 'Order not retrievable'], 500);
+                }
+
+                $state = (string) ($order['state'] ?? '');
+                $reason = match (true) {
+                    in_array($state, self::FAILED_REFUND_STATES) => $state,
+                    $state === 'completed' => null,
+                    $event === 'ORDER_PAYMENT_DECLINED' => 'declined',
+                    $event === 'ORDER_PAYMENT_FAILED' => 'failed',
+                    default => null,
+                };
+
+                if ($reason) {
+                    $this->storeRefund($payment, $refund_id, ['state' => in_array($reason, self::FAILED_REFUND_STATES) ? $reason : 'failed']);
+                    $this->noteRefund($payment, "Revolut did not complete refund {$refund_id} ({$reason}). Nothing was recorded.");
+                    $this->log(['message' => "Refund {$refund_id} {$reason}", 'response' => $order], false);
+
+                    return response()->json([], 200);
+                }
+
+                if ($state !== 'completed') {
+                    return response()->json([], 200);
+                }
+
+                $amount = $this->convertFromRevolutAmount((int) ($order['amount'] ?? 0));
+
+                $recorded = $this->recordRefund($payment, $refund_id, $amount);
+
+                $this->storeRefund($payment, $refund_id, [
+                    'state' => $state,
+                    'settled_at' => now()->toIso8601String(),
+                    'recorded' => $recorded,
+                ]);
+
+                $this->log(['message' => "Refund {$refund_id} completed", 'response' => $order], true);
+
+                return response()->json([], 200);
+            });
+        } catch (LockTimeoutException) {
+            return response()->json(['message' => 'Refund is being updated'], 500);
+        }
+    }
+
+    /**
+     * Applies the refund to invoices as Stripe's ChargeRefunded does; a partial
+     * refund of a payment for several invoices is left to the merchant.
+     */
+    private function recordRefund(Payment $payment, string $refund_id, float $amount): bool
+    {
+        $precision = $this->currencyPrecision();
+
+        $invoices = $payment->paymentables
+            ->where('paymentable_type', 'invoices')
+            ->map(fn ($pivot) => [
+                'invoice_id' => $pivot->paymentable_id,
+                'amount' => round($pivot->amount - $pivot->refunded, $precision),
+            ])
+            ->values();
+
+        if ($invoices->count() == 1 && $invoices->first()['amount'] >= $amount) {
+            $invoices = collect([['invoice_id' => $invoices->first()['invoice_id'], 'amount' => $amount]]);
+        } elseif (round($invoices->sum('amount'), $precision) != round($amount, $precision)) {
+            $message = "Revolut completed refund {$refund_id} of {$amount}. This payment covers several invoices, so apply it to the invoices manually.";
+
+            $this->noteRefund($payment, $message);
+            $this->notifyOwner($payment, $message);
+
+            return false;
+        }
+
+        $payment->refund([
+            'id' => $payment->id,
+            'amount' => $amount,
+            'invoices' => $invoices->toArray(),
+            'date' => now()->format('Y-m-d'),
+            'gateway_refund' => false,
+            'email_receipt' => false,
+            'via_webhook' => true,
+        ]);
+
+        $this->noteRefund($payment, "Refunded via Revolut (refund {$refund_id}).");
+
+        return true;
+    }
+
+    private function notifyOwner(Payment $payment, string $message): void
+    {
+        $company = $payment->company;
+
+        App::setLocale($company->getLocale());
+
+        $mo = new EmailObject();
+        $mo->subject = "Refund processed in Revolut for payment {$payment->number}, action required.";
+        $mo->body = $message;
+        $mo->text_body = $message;
+        $mo->company_key = $company->company_key;
+        $mo->html_template = 'email.template.generic';
+        $mo->to = [new Address($company->owner()->email, $company->owner()->present()->name())];
+
+        Email::dispatch($mo, $company);
     }
 
     /**

@@ -16,6 +16,7 @@ use App\Exceptions\PaymentRefundFailed;
 use App\Models\CompanyGateway;
 use App\Models\Gateway;
 use App\Models\GatewayType;
+use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\PaymentHash;
 use App\PaymentDrivers\RevolutPaymentDriver;
@@ -149,6 +150,194 @@ class RevolutRefundTest extends TestCase
         $this->assertSame(Payment::STATUS_COMPLETED, $payment->status_id);
     }
 
+    public function testCompletedRefundIsRecordedWhenRevolutsWebhookArrives(): void
+    {
+        [$payment, $invoice] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 2510))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(25.10, $payment->refunded);
+        $this->assertSame(Payment::STATUS_PARTIALLY_REFUNDED, $payment->status_id);
+        $this->assertEquals(25.10, $invoice[0]->fresh()->balance);
+        $this->assertSame([], $this->driver->pendingRefunds($payment));
+    }
+
+    public function testRepeatedWebhookRecordsTheRefundOnce(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 2510))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+
+        $this->assertEquals(25.10, $payment->fresh()->refunded);
+    }
+
+    #[DataProvider('failedStates')]
+    public function testRefundRevolutDidNotCompleteIsNotRecorded(string $state): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', $state, 2510))]);
+
+        $this->postSignedWebhook($this->event('ORDER_FAILED', 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(0, $payment->refunded);
+        $this->assertSame([], $this->driver->pendingRefunds($payment));
+        $this->assertStringContainsString("Revolut did not complete refund refund_1 ({$state})", (string) $payment->private_notes);
+    }
+
+    #[DataProvider('refundFailureEvents')]
+    public function testRefundRevolutDeclinedOrFailedIsNotRecordedOrKeptPending(string $event, string $reason): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'processing', 2510))]);
+
+        $this->postSignedWebhook($this->event($event, 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(0, $payment->refunded);
+        $this->assertSame([], $this->driver->pendingRefunds($payment));
+        $this->assertStringContainsString("Revolut did not complete refund refund_1 ({$reason})", (string) $payment->private_notes);
+    }
+
+    #[DataProvider('refundFailureEvents')]
+    public function testRefundCompletedBeforeAStaleFailureEventIsRecorded(string $event): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 2510))]);
+
+        $this->postSignedWebhook($this->event($event, 'refund_1'))->assertOk();
+
+        $this->assertEquals(25.10, $payment->fresh()->refunded);
+    }
+
+    public static function refundFailureEvents(): array
+    {
+        return [
+            'declined' => ['ORDER_PAYMENT_DECLINED', 'declined'],
+            'failed' => ['ORDER_PAYMENT_FAILED', 'failed'],
+        ];
+    }
+
+    public function testWebhookIsIgnoredWhileRevolutIsStillProcessingTheRefund(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'processing', 2510))]);
+
+        $this->postSignedWebhook($this->event('ORDER_AUTHORISED', 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(0, $payment->refunded);
+        $this->assertEquals(['refund_1' => 25.10], $this->driver->pendingRefunds($payment));
+    }
+
+    public function testPartialRefundOfAPaymentForSeveralInvoicesIsLeftToTheMerchant(): void
+    {
+        [$payment] = $this->paidInvoices([60.00, 40.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 2510))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(0, $payment->refunded);
+        $this->assertSame([], $this->driver->pendingRefunds($payment));
+        $this->assertStringContainsString('apply it to the invoices', (string) $payment->private_notes);
+    }
+
+    public function testFullRefundOfAPaymentForSeveralInvoicesIsRecordedOnEachInvoice(): void
+    {
+        [$payment, $invoices] = $this->paidInvoices([60.00, 40.00]);
+        $this->startRefund($payment, 'refund_1', 100.00);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 10000))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(100.00, $payment->refunded);
+        $this->assertSame(Payment::STATUS_REFUNDED, $payment->status_id);
+        $this->assertEquals(60.00, $invoices[0]->fresh()->balance);
+        $this->assertEquals(40.00, $invoices[1]->fresh()->balance);
+    }
+
+    private function startRefund(Payment $payment, string $refund_id, float $amount): void
+    {
+        Http::fake(['*/api/orders/order_1/refund' => Http::response($this->refundOrder($refund_id, 'pending', $this->driver->convertToRevolutAmount($amount)))]);
+
+        $this->assertFalse($this->driver->refund($payment, $amount)['success']);
+
+        // Later fakes must not answer with this response.
+        Http::swap(new \Illuminate\Http\Client\Factory());
+    }
+
+    private function event(string $event, string $order_id): string
+    {
+        return json_encode(['event' => $event, 'order_id' => $order_id]);
+    }
+
+    private function postSignedWebhook(string $body)
+    {
+        $timestamp = (string) (int) (microtime(true) * 1000);
+
+        return $this->call('POST', route('payment_webhook', [
+            'company_key' => $this->company->company_key,
+            'company_gateway_id' => $this->company_gateway->hashed_id,
+        ]), [], [], [], [
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_REVOLUT_REQUEST_TIMESTAMP' => $timestamp,
+            'HTTP_REVOLUT_SIGNATURE' => 'v1=' . hash_hmac('sha256', "v1.{$timestamp}.{$body}", 'wsk_test_secret'),
+        ], $body);
+    }
+
+    /**
+     * @return array{0: Payment, 1: array<int, Invoice>}
+     */
+    private function paidInvoices(array $amounts): array
+    {
+        $invoices = array_map(fn (float $amount) => Invoice::factory()->create([
+            'company_id' => $this->company->id,
+            'user_id' => $this->user->id,
+            'client_id' => $this->client->id,
+            'amount' => $amount,
+            'balance' => $amount,
+            'paid_to_date' => 0,
+            'status_id' => Invoice::STATUS_SENT,
+        ]), $amounts);
+
+        $total = array_sum($amounts);
+
+        $this->buildDriver($total, array_map(fn (Invoice $invoice) => [
+            'invoice_id' => $invoice->hashed_id,
+            'amount' => (float) $invoice->amount,
+        ], $invoices), $invoices[0]->id);
+
+        $payment = $this->driver->recordOrder([
+            'id' => 'order_1',
+            'state' => 'completed',
+            'amount' => $this->driver->convertToRevolutAmount($total),
+            'currency' => $this->client->getCurrencyCode(),
+        ]);
+
+        return [$payment, $invoices];
+    }
+
     private function refundOrder(string $id, string $state, int $amount): array
     {
         return [
@@ -173,7 +362,7 @@ class RevolutRefundTest extends TestCase
         ]);
     }
 
-    private function buildDriver(float $amount_with_fee): void
+    private function buildDriver(float $amount_with_fee, array $invoices = [], ?int $fee_invoice_id = null): void
     {
         $gateway = Gateway::where('provider', 'Revolut')->firstOrFail();
 
@@ -187,10 +376,10 @@ class RevolutRefundTest extends TestCase
         $this->payment_hash = PaymentHash::create([
             'company_id' => $this->company->id,
             'hash' => str()->random(32),
-            'fee_invoice_id' => $this->invoice->id,
+            'fee_invoice_id' => $fee_invoice_id ?? $this->invoice->id,
             'data' => json_decode(json_encode([
                 'amount_with_fee' => $amount_with_fee,
-                'invoices' => [],
+                'invoices' => $invoices,
                 'order_id' => 'order_1',
                 'gateway_type_id' => GatewayType::HOSTED_PAGE,
             ])),
