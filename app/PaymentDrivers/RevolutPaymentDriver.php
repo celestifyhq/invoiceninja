@@ -72,6 +72,11 @@ class RevolutPaymentDriver extends BaseDriver
     /** Payment states of a failed attempt, after which the order can be paid again. */
     private const FAILED_PAYMENT_STATES = ['declined', 'soft_declined', 'cancelled', 'failed'];
 
+    public const FAILED_REFUND_STATES = ['failed', 'cancelled'];
+
+    /** Marks refunds sent from Invoice Ninja, so refunds made in the Revolut dashboard can be told apart. */
+    public const REFUND_TAG = '(Invoice Ninja)';
+
     /** saved_payment_method.type per gateway type. */
     private const SAVED_METHOD_TYPES = [
         GatewayType::CREDIT_CARD => 'card',
@@ -152,31 +157,132 @@ class RevolutPaymentDriver extends BaseDriver
     }
 
     /**
-     * Refund (part of) a completed order.
+     * Refund (part of) a completed order. Revolut refunds are asynchronous:
+     * only a completed one is reported as successful; one in progress is kept
+     * in payment->meta->revolut_refunds until Revolut's webhook.
      */
     public function refund(Payment $payment, $amount, $return_client_response = false)
     {
         $this->client = $payment->client;
 
         $order_id = (string) $payment->transaction_reference;
+        $revolut_amount = $this->convertToRevolutAmount((float) $amount);
 
-        $response = $this->api()->refundOrder($order_id, [
-            'amount' => $this->convertToRevolutAmount((float) $amount),
-            'currency' => $payment->currency->code ?? $this->client->getCurrencyCode(),
-            'description' => ctrans('texts.refund') . ' ' . $payment->number,
-        ]);
+        try {
+            // Same lifetime and wait as Helcim ACH's payment operation lock.
+            return Cache::lock('revolut_refund_' . $payment->id, 60)->block(5, function () use ($payment, $amount, $order_id, $revolut_amount) {
+                $left = $this->convertToRevolutAmount((float) $payment->amount - (float) $payment->refunded)
+                    - array_sum(array_map(fn ($pending) => $this->convertToRevolutAmount($pending), $this->pendingRefunds($payment)));
 
-        $body = MerchantApi::body($response);
-        $success = $response?->successful() ?? false;
+                if ($revolut_amount > $left) {
+                    return $this->refundResult(false, 'The refund is more than is left to refund once the refunds Revolut is still processing are counted.', [], 422);
+                }
 
-        $this->log(['response' => $body, 'data' => ['amount' => $amount, 'order_id' => $order_id]], $success);
+                $response = $this->api()->refundOrder($order_id, [
+                    'amount' => $revolut_amount,
+                    'currency' => $payment->currency->code ?? $this->client->getCurrencyCode(),
+                    'description' => ctrans('texts.refund') . ' ' . $payment->number . ' ' . self::REFUND_TAG,
+                ]);
 
+                $body = MerchantApi::body($response);
+                $code = $response?->status() ?? 500;
+
+                if (! ($response?->successful() ?? false)) {
+                    $this->log(['response' => $body, 'data' => ['amount' => $amount, 'order_id' => $order_id]], false);
+
+                    return $this->refundResult(false, MerchantApi::errorMessage($body, 'Refund failed'), $body, $code);
+                }
+
+                $refund_id = (string) ($body['id'] ?? '');
+                $state = (string) ($body['state'] ?? '');
+
+                $this->log(['response' => $body, 'data' => ['amount' => $amount, 'order_id' => $order_id]], ! in_array($state, self::FAILED_REFUND_STATES));
+
+                if ($refund_id === '') {
+                    return $this->refundResult(false, 'Revolut did not return a refund order.', $body, $code);
+                }
+
+                $this->storeRefund($payment, $refund_id, [
+                    'amount' => (float) $amount,
+                    'state' => $state,
+                    'source' => 'app',
+                    'requested_at' => now()->toIso8601String(),
+                    'settled_at' => $state === 'completed' ? now()->toIso8601String() : null,
+                ]);
+
+                if ($state === 'completed') {
+                    return $this->refundResult(true, $refund_id, $body, $code, $refund_id);
+                }
+
+                if (in_array($state, self::FAILED_REFUND_STATES)) {
+                    return $this->refundResult(false, MerchantApi::errorMessage($body, "Revolut did not complete refund {$refund_id} ({$state})."), $body, $code);
+                }
+
+                $this->noteRefund($payment, "Revolut refund {$refund_id} of {$amount} is still being processed by Revolut. It will be recorded when Revolut completes it.");
+
+                return $this->refundResult(false, "Revolut is still processing refund {$refund_id}. It will be recorded when Revolut completes it.", $body, $code);
+            });
+        } catch (LockTimeoutException) {
+            return $this->refundResult(false, 'Another refund of this payment is in progress. Try again in a moment.', [], 409);
+        }
+    }
+
+    /** @return array<string, float> amounts Revolut is still refunding, by refund order id */
+    public function pendingRefunds(Payment $payment): array
+    {
+        $pending = [];
+
+        foreach ($this->storedRefunds($payment) as $refund_id => $refund) {
+            if (empty($refund['settled_at']) && ! in_array($refund['state'] ?? '', self::FAILED_REFUND_STATES)) {
+                $pending[(string) $refund_id] = (float) $refund['amount'];
+            }
+        }
+
+        return $pending;
+    }
+
+    /** @return array<string, array<string, mixed>> */
+    private function storedRefunds(Payment $payment): array
+    {
+        $meta = json_decode(json_encode($payment->meta ?? []), true);
+
+        return is_array($meta['revolut_refunds'] ?? null) ? $meta['revolut_refunds'] : [];
+    }
+
+    /** Merged into the meta read back from the database, so other keys are kept. */
+    private function storeRefund(Payment $payment, string $refund_id, array $refund): void
+    {
+        $stored = Payment::withTrashed()->find($payment->id);
+
+        $meta = json_decode(json_encode($stored->meta ?? []), true) ?: [];
+        $meta['revolut_refunds'][$refund_id] = array_merge($meta['revolut_refunds'][$refund_id] ?? [], $refund);
+
+        $stored->meta = $meta;
+        $stored->saveQuietly();
+
+        $payment->meta = $stored->meta;
+        $payment->syncOriginalAttribute('meta');
+    }
+
+    private function noteRefund(Payment $payment, string $line): void
+    {
+        $stored = Payment::withTrashed()->find($payment->id);
+
+        $stored->private_notes = trim(($stored->private_notes ?? '') . "\n" . $line);
+        $stored->saveQuietly();
+
+        $payment->private_notes = $stored->private_notes;
+        $payment->syncOriginalAttribute('private_notes');
+    }
+
+    private function refundResult(bool $success, string $description, array $body, int $code, ?string $refund_id = null): array
+    {
         return [
-            'transaction_reference' => $success ? ($body['id'] ?? $order_id) : null,
+            'transaction_reference' => $refund_id,
             'transaction_response' => json_encode($body),
             'success' => $success,
-            'description' => $success ? ($body['id'] ?? $payment->number) : MerchantApi::errorMessage($body, 'Refund failed'),
-            'code' => $response?->status() ?? 500,
+            'description' => $description,
+            'code' => $code,
         ];
     }
 
@@ -540,7 +646,7 @@ class RevolutPaymentDriver extends BaseDriver
         $event = json_decode($request->getContent(), true);
 
         if (! is_array($event) || empty($event['order_id'])
-            || ! in_array($event['event'] ?? null, ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED'], true)) {
+            || ! in_array($event['event'] ?? null, ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED', 'ORDER_PAYMENT_DECLINED', 'ORDER_PAYMENT_FAILED'], true)) {
             return response()->json([], 200);
         }
 

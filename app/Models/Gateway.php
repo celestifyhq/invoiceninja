@@ -289,9 +289,9 @@ class Gateway extends StaticModel
                 ]; //Helcim
             case 71:
                 return [
-                    GatewayType::CREDIT_CARD => ['refund' => true, 'token_billing' => true, 'webhooks' => ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED']],
-                    GatewayType::REVOLUT_PAY => ['refund' => true, 'token_billing' => true, 'webhooks' => ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED']],
-                    GatewayType::HOSTED_PAGE => ['refund' => true, 'token_billing' => false, 'webhooks' => ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED']],
+                    GatewayType::CREDIT_CARD => ['refund' => true, 'token_billing' => true, 'webhooks' => ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED', 'ORDER_PAYMENT_DECLINED', 'ORDER_PAYMENT_FAILED']],
+                    GatewayType::REVOLUT_PAY => ['refund' => true, 'token_billing' => true, 'webhooks' => ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED', 'ORDER_PAYMENT_DECLINED', 'ORDER_PAYMENT_FAILED']],
+                    GatewayType::HOSTED_PAGE => ['refund' => true, 'token_billing' => false, 'webhooks' => ['ORDER_COMPLETED', 'ORDER_AUTHORISED', 'ORDER_CANCELLED', 'ORDER_FAILED', 'ORDER_PAYMENT_DECLINED', 'ORDER_PAYMENT_FAILED']],
                 ]; //Revolut
             default:
                 return [];

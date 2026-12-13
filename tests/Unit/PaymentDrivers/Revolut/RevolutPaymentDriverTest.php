@@ -25,6 +25,7 @@ use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\MockAccountData;
 use Tests\TestCase;
 
@@ -260,6 +261,36 @@ class RevolutPaymentDriverTest extends TestCase
         $this->postSignedWebhook($body)->assertOk();
 
         Http::assertNothingSent();
+    }
+
+    #[DataProvider('refundOrderEvents')]
+    public function testRefundDeclineAndFailureEventsAreRead(string $event): void
+    {
+        $this->buildDriver(100.00);
+
+        Http::fake(['*/api/orders/order_1' => Http::response($this->order('completed', 10000))]);
+
+        $body = json_encode(['event' => $event, 'order_id' => 'order_1', 'merchant_order_ext_ref' => $this->payment_hash->hash]);
+
+        $this->postSignedWebhook($body)->assertOk();
+
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/api/orders/order_1'));
+    }
+
+    #[DataProvider('refundOrderEvents')]
+    public function testGatewayRegistersTheRefundDeclineAndFailureEvents(string $event): void
+    {
+        $methods = Gateway::where('provider', 'Revolut')->firstOrFail()->getMethods();
+
+        foreach ($methods as $method) {
+            $this->assertContains($event, $method['webhooks']);
+        }
+    }
+
+    /** Revolut sends these for a refund order it declines or fails. */
+    public static function refundOrderEvents(): array
+    {
+        return [['ORDER_PAYMENT_DECLINED'], ['ORDER_PAYMENT_FAILED']];
     }
 
     private function postSignedWebhook(string $body, string $secret = self::SIGNING_SECRET)
