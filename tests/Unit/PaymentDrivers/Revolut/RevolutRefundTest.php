@@ -277,6 +277,73 @@ class RevolutRefundTest extends TestCase
         $this->assertEquals(40.00, $invoices[1]->fresh()->balance);
     }
 
+    public function testRefundMadeInTheRevolutDashboardIsRecorded(): void
+    {
+        [$payment, $invoices] = $this->paidInvoices([100.00]);
+
+        Http::fake(['*/api/orders/refund_9' => Http::response($this->refundOrder('refund_9', 'completed', 4000, 'Customer asked'))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_9'))->assertOk();
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_9'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(40.00, $payment->refunded);
+        $this->assertEquals(40.00, $invoices[0]->fresh()->balance);
+        $this->assertSame('dashboard', $payment->meta->revolut_refunds->refund_9->source);
+    }
+
+    public function testDashboardRefundOfAnotherGatewaysPaymentIsIgnored(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+
+        $order = $this->refundOrder('refund_9', 'completed', 4000);
+        $order['related_order_id'] = 'someone_elses_order';
+        Http::fake(['*/api/orders/refund_9' => Http::response($order)]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_9'))->assertOk();
+
+        $this->assertEquals(0, $payment->fresh()->refunded);
+    }
+
+    public function testDashboardRefundOfMoreThanIsLeftIsNotRecorded(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $payment->refunded = 80;
+        $payment->saveQuietly();
+
+        Http::fake(['*/api/orders/refund_9' => Http::response($this->refundOrder('refund_9', 'completed', 4000))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_9'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(80, $payment->refunded);
+        $this->assertStringContainsString('more than is left to refund', (string) $payment->private_notes);
+    }
+
+    public function testInvoiceNinjaRefundNotYetKeptOnThePaymentIsRetriedLater(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+
+        Http::fake(['*/api/orders/refund_9' => Http::response($this->refundOrder('refund_9', 'completed', 4000, 'Refund P-1 ' . RevolutPaymentDriver::REFUND_TAG))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_9'))->assertStatus(500);
+
+        $this->assertEquals(0, $payment->fresh()->refunded);
+    }
+
+    public function testUnfinishedDashboardRefundIsNotRecorded(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+
+        Http::fake(['*/api/orders/refund_9' => Http::response($this->refundOrder('refund_9', 'processing', 4000))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_9'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(0, $payment->refunded);
+        $this->assertSame([], $this->driver->pendingRefunds($payment));
+    }
+
     private function startRefund(Payment $payment, string $refund_id, float $amount): void
     {
         Http::fake(['*/api/orders/order_1/refund' => Http::response($this->refundOrder($refund_id, 'pending', $this->driver->convertToRevolutAmount($amount)))]);
@@ -338,13 +405,14 @@ class RevolutRefundTest extends TestCase
         return [$payment, $invoices];
     }
 
-    private function refundOrder(string $id, string $state, int $amount): array
+    private function refundOrder(string $id, string $state, int $amount, string $description = ''): array
     {
         return [
             'id' => $id,
             'type' => 'refund',
             'state' => $state,
             'amount' => $amount,
+            'description' => $description,
             'currency' => $this->client->getCurrencyCode(),
             'related_order_id' => 'order_1',
         ];

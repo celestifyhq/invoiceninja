@@ -666,7 +666,10 @@ class RevolutPaymentDriver extends BaseDriver
 
         // Only act on orders this gateway created for that payment hash.
         if (! $payment_hash || ($payment_hash->data->order_id ?? null) !== $event['order_id'] || ! $payment_hash->fee_invoice) {
-            return response()->json([], 200);
+            // Or on a refund made in the Revolut dashboard.
+            return $event['event'] === 'ORDER_COMPLETED'
+                ? $this->recordDashboardRefund((string) $event['order_id'])
+                : response()->json([], 200);
         }
 
         $this->setPaymentHash($payment_hash);
@@ -756,6 +759,79 @@ class RevolutPaymentDriver extends BaseDriver
                 ]);
 
                 $this->log(['message' => "Refund {$refund_id} completed", 'response' => $order], true);
+
+                return response()->json([], 200);
+            });
+        } catch (LockTimeoutException) {
+            return response()->json(['message' => 'Refund is being updated'], 500);
+        }
+    }
+
+    /**
+     * Records a completed refund made in the Revolut dashboard, read back
+     * from the API, when it refunds a payment of this gateway.
+     */
+    private function recordDashboardRefund(string $order_id)
+    {
+        if (! preg_match('/^[A-Za-z0-9_-]+$/', $order_id)) {
+            return response()->json([], 200);
+        }
+
+        $order = $this->api()->retrieveOrder($order_id);
+
+        if (! $order) {
+            return response()->json(['message' => 'Order not retrievable'], 500);
+        }
+
+        if (($order['type'] ?? null) !== 'refund' || ($order['state'] ?? null) !== 'completed' || empty($order['related_order_id'])) {
+            return response()->json([], 200);
+        }
+
+        $payment = Payment::withTrashed()
+            ->where('company_gateway_id', $this->company_gateway->id)
+            ->where('transaction_reference', (string) $order['related_order_id'])
+            ->first();
+
+        if (! $payment) {
+            return response()->json([], 200);
+        }
+
+        $this->setClient($payment->client);
+
+        try {
+            return Cache::lock('revolut_refund_' . $payment->id, 60)->block(5, function () use ($payment, $order) {
+                $payment = $payment->fresh();
+                $refund_id = (string) $order['id'];
+
+                // Sent from Invoice Ninja: the retry is settled by settleRefund() once it is kept.
+                if (array_key_exists($refund_id, $this->storedRefunds($payment))
+                    || str_contains((string) ($order['description'] ?? ''), self::REFUND_TAG)) {
+                    return response()->json(['message' => 'Refund not recorded yet'], 500);
+                }
+
+                $amount = $this->convertFromRevolutAmount((int) ($order['amount'] ?? 0));
+                $left = $this->convertToRevolutAmount((float) $payment->amount - (float) $payment->refunded);
+
+                $refund = [
+                    'amount' => $amount,
+                    'state' => 'completed',
+                    'source' => 'dashboard',
+                    'requested_at' => (string) ($order['created_at'] ?? now()->toIso8601String()),
+                    'settled_at' => now()->toIso8601String(),
+                ];
+
+                if ((int) $order['amount'] > $left) {
+                    $this->storeRefund($payment, $refund_id, $refund + ['recorded' => false]);
+                    $this->noteRefund($payment, "Revolut refund {$refund_id} of {$amount} was made in the Revolut dashboard but is more than is left to refund, so it was not recorded.");
+                    $this->log(['message' => "Dashboard refund {$refund_id} not recorded", 'response' => $order], false);
+
+                    return response()->json([], 200);
+                }
+
+                $recorded = $this->recordRefund($payment, $refund_id, $amount);
+
+                $this->storeRefund($payment, $refund_id, $refund + ['recorded' => $recorded]);
+                $this->log(['message' => "Dashboard refund {$refund_id} completed", 'response' => $order], true);
 
                 return response()->json([], 200);
             });

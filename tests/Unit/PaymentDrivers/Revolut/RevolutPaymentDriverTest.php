@@ -254,9 +254,23 @@ class RevolutPaymentDriverTest extends TestCase
     {
         $this->buildDriver(100.00);
 
-        Http::fake();
+        // Read back in case it is a refund made in the Revolut dashboard.
+        Http::fake(['*/api/orders/someone_elses_order' => Http::response(['id' => 'someone_elses_order', 'type' => 'payment', 'state' => 'completed', 'amount' => 10000])]);
 
         $body = json_encode(['event' => 'ORDER_COMPLETED', 'order_id' => 'someone_elses_order', 'merchant_order_ext_ref' => $this->payment_hash->hash]);
+
+        $this->postSignedWebhook($body)->assertOk();
+
+        $this->assertSame(0, Payment::where('company_gateway_id', $this->company_gateway->id)->count());
+    }
+
+    public function testWebhookForAnotherOrderThatIsNotCompletedIsNotReadBack(): void
+    {
+        $this->buildDriver(100.00);
+
+        Http::fake();
+
+        $body = json_encode(['event' => 'ORDER_AUTHORISED', 'order_id' => 'someone_elses_order', 'merchant_order_ext_ref' => $this->payment_hash->hash]);
 
         $this->postSignedWebhook($body)->assertOk();
 
