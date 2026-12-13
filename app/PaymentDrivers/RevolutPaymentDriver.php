@@ -175,8 +175,11 @@ class RevolutPaymentDriver extends BaseDriver
         try {
             // Same lifetime and wait as Helcim ACH's payment operation lock.
             return Cache::lock('revolut_refund_' . $payment->id, 60)->block(5, function () use ($payment, $amount, $order_id, $revolut_amount) {
-                $left = $this->convertToRevolutAmount((float) $payment->amount - (float) $payment->refunded)
-                    - array_sum(array_map(fn ($pending) => $this->convertToRevolutAmount($pending), $this->pendingRefunds($payment)));
+                // A refund may have been recorded since core loaded $payment.
+                $current = Payment::withTrashed()->find($payment->id);
+
+                $left = $this->convertToRevolutAmount((float) $current->amount - (float) $current->refunded)
+                    - array_sum(array_map(fn ($pending) => $this->convertToRevolutAmount($pending), $this->pendingRefunds($current)));
 
                 if ($revolut_amount > $left) {
                     return $this->refundResult(false, 'The refund is more than is left to refund once the refunds Revolut is still processing are counted.', [], 422);
@@ -810,7 +813,6 @@ class RevolutPaymentDriver extends BaseDriver
                 }
 
                 $amount = $this->convertFromRevolutAmount((int) ($order['amount'] ?? 0));
-                $left = $this->convertToRevolutAmount((float) $payment->amount - (float) $payment->refunded);
 
                 $refund = [
                     'amount' => $amount,
@@ -819,14 +821,6 @@ class RevolutPaymentDriver extends BaseDriver
                     'requested_at' => (string) ($order['created_at'] ?? now()->toIso8601String()),
                     'settled_at' => now()->toIso8601String(),
                 ];
-
-                if ((int) $order['amount'] > $left) {
-                    $this->storeRefund($payment, $refund_id, $refund + ['recorded' => false]);
-                    $this->noteRefund($payment, "Revolut refund {$refund_id} of {$amount} was made in the Revolut dashboard but is more than is left to refund, so it was not recorded.");
-                    $this->log(['message' => "Dashboard refund {$refund_id} not recorded", 'response' => $order], false);
-
-                    return response()->json([], 200);
-                }
 
                 $recorded = $this->recordRefund($payment, $refund_id, $amount);
 
@@ -842,11 +836,25 @@ class RevolutPaymentDriver extends BaseDriver
 
     /**
      * Applies the refund to invoices as Stripe's ChargeRefunded does; a partial
-     * refund of a payment for several invoices is left to the merchant.
+     * refund of a payment for several invoices is left to the merchant. Nothing
+     * is recorded for a deleted payment or for more than is left to refund.
      */
     private function recordRefund(Payment $payment, string $refund_id, float $amount): bool
     {
         $precision = $this->currencyPrecision();
+
+        if ($payment->is_deleted) {
+            $this->noteRefund($payment, "Revolut completed refund {$refund_id} of {$amount}, but the payment is deleted, so it was not recorded.");
+
+            return false;
+        }
+
+        if ($this->convertToRevolutAmount($amount) > $this->convertToRevolutAmount((float) $payment->amount - (float) $payment->refunded)) {
+            $this->noteRefund($payment, "Revolut completed refund {$refund_id} of {$amount}, but it is more than is left to refund, so it was not recorded.");
+            $this->log(['message' => "Refund {$refund_id} not recorded: more than is left to refund"], false);
+
+            return false;
+        }
 
         $invoices = $payment->paymentables
             ->where('paymentable_type', 'invoices')
@@ -856,7 +864,9 @@ class RevolutPaymentDriver extends BaseDriver
             ])
             ->values();
 
-        if ($invoices->count() == 1 && $invoices->first()['amount'] >= $amount) {
+        if ($invoices->isEmpty()) {
+            // Not applied to any invoice: refunded from the payment alone.
+        } elseif ($invoices->count() == 1 && $invoices->first()['amount'] >= $amount) {
             $invoices = collect([['invoice_id' => $invoices->first()['invoice_id'], 'amount' => $amount]]);
         } elseif (round($invoices->sum('amount'), $precision) != round($amount, $precision)) {
             $message = "Revolut completed refund {$refund_id} of {$amount}. This payment covers several invoices, so apply it to the invoices manually.";

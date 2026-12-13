@@ -344,6 +344,69 @@ class RevolutRefundTest extends TestCase
         $this->assertSame([], $this->driver->pendingRefunds($payment));
     }
 
+    public function testRefundCountsWhatWasRefundedSinceThePaymentWasLoaded(): void
+    {
+        $payment = $this->paidPayment();
+
+        $elsewhere = Payment::find($payment->id);
+        $elsewhere->refunded = 80;
+        $elsewhere->saveQuietly();
+
+        Http::fake();
+
+        $this->assertFalse($this->driver->refund($payment, 30.00)['success']);
+        Http::assertNothingSent();
+    }
+
+    public function testCompletedRefundOfMoreThanIsLeftIsNotRecorded(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 40.00);
+
+        // Recorded in Invoice Ninja without the gateway in the meantime.
+        $elsewhere = Payment::find($payment->id);
+        $elsewhere->refunded = 80;
+        $elsewhere->saveQuietly();
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 4000))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(80, $payment->refunded);
+        $this->assertSame([], $this->driver->pendingRefunds($payment));
+        $this->assertStringContainsString('more than is left to refund', (string) $payment->private_notes);
+    }
+
+    public function testRefundOfADeletedPaymentIsNotRecorded(): void
+    {
+        [$payment] = $this->paidInvoices([100.00]);
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        $payment->is_deleted = true;
+        $payment->saveQuietly();
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 2510))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+
+        $payment = $payment->fresh();
+        $this->assertEquals(0, $payment->refunded);
+        $this->assertStringContainsString('deleted', (string) $payment->private_notes);
+    }
+
+    public function testRefundOfAPaymentWithNoInvoicesIsRecordedOnThePayment(): void
+    {
+        $payment = $this->paidPayment();
+        $this->startRefund($payment, 'refund_1', 25.10);
+
+        Http::fake(['*/api/orders/refund_1' => Http::response($this->refundOrder('refund_1', 'completed', 2510))]);
+
+        $this->postSignedWebhook($this->event('ORDER_COMPLETED', 'refund_1'))->assertOk();
+
+        $this->assertEquals(25.10, $payment->fresh()->refunded);
+    }
+
     private function startRefund(Payment $payment, string $refund_id, float $amount): void
     {
         Http::fake(['*/api/orders/order_1/refund' => Http::response($this->refundOrder($refund_id, 'pending', $this->driver->convertToRevolutAmount($amount)))]);
