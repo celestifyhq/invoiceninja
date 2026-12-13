@@ -100,6 +100,8 @@ class GatewayType extends StaticModel
 
     public const CARD_PRESENT = 32;
 
+    public const REVOLUT_PAY = 33;
+
     public function gateway()
     {
         return $this->belongsTo(Gateway::class);
@@ -175,6 +177,8 @@ class GatewayType extends StaticModel
                 return ctrans('texts.promptpay');
             case self::CARD_PRESENT:
                 return ctrans('texts.card_present');
+            case self::REVOLUT_PAY:
+                return ctrans('texts.revolut_pay');
 
             default:
                 return ' ';
